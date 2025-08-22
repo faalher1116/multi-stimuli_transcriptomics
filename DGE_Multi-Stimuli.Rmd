@@ -1,0 +1,778 @@
+---
+title: "Differential gene expression analysis of multi-stimuli data"
+author: "Fabián Hernández"
+date: "`r Sys.Date()`"
+output: html_document
+---
+# Code description
+
+The following code describes step by step the analysis framework of transcriptomic data that considers non-additive interactions of pairwise combinations of stress-inducing stimuli, but can be adapted to any experiment evaluating the interaction of two conditions in gene expression. Here I identify genes interacting in a non-additive manner that I will later classify in different interaction profiles using a Python script
+
+```{r setup, message=FALSE}
+
+# Data manipulation and visualization
+library(tidyverse)
+library(dplyr)
+library(cowplot)
+library(ggrepel)
+library(Matrix)
+library(corrplot)
+library(glue)
+library(fs)
+library(matrixStats)
+# Differential expression analysis
+library(edgeR)
+library(limma)
+library(qvalue)
+
+# Additional visualization
+library(pheatmap)
+library(RColorBrewer)
+library(ComplexHeatmap)
+library(circlize)
+
+```
+
+# Setup directories and load data
+
+```{r setup_directories}
+# Set up directories
+input_dir <- "/Users/fabianhernandez/Chevrier_Lab/PCTS_Project/KI_EXPs/input"  # Update this path
+output_dir <- "/Users/fabianhernandez/Chevrier_Lab/PCTS_Project/KI_EXPs/output"  # Update this path
+
+# Create output directories
+dir.create(file.path(output_dir, "plots"), showWarnings = FALSE, recursive = TRUE)
+dir.create(file.path(output_dir, "tables"), showWarnings = FALSE, recursive = TRUE)
+
+
+```
+
+```{r load_data}
+#Sparse Matrix
+features <- read.table(fs::path(input_dir, 'features.tsv'),sep = "\t") %>% select(c(1,2)) %>%
+  `colnames<-`(c("ENSEMBL","Gene"))
+data <- readMM(file.path(input_dir, 'matrix.mtx'))
+colnames(data) <- read_lines(file.path(input_dir, 'barcodes.tsv'))
+rownames(data) <- make.names(features$Gene, unique = T)
+
+# Load metadata
+metadata <- read.csv(file.path(input_dir, "metadata.csv"), stringsAsFactors = FALSE)
+metadata$Donor <- as.factor(metadata$Donor)
+metadata$Condition <- as.factor(metadata$Condition)
+
+# Ensure sample names match between counts and metadata
+counts <- as.matrix(data)
+counts <- counts[,metadata$Barcode]
+
+# Add sample IDs to metadata for easier tracking
+metadata$Sample_ID <- paste(metadata$Organ, metadata$Donor, metadata$Condition, 
+                           metadata$Biological_Replicate, sep = "_")
+
+for (exper in 1:length(colnames(counts))) {
+  colnames(counts)[exper] = as.character(metadata[metadata$Barcode == colnames(counts)[exper],6])
+}
+```
+
+# Quality Control
+
+## Total counts per sample
+```{r quality_control_plots}
+# Plot total counts per sample
+
+# Calculate total counts per sample
+count_summary <- data.frame(
+  Sample_ID = colnames(counts),
+  Total_Counts = colSums(counts)
+) %>%
+  left_join(metadata, by = "Sample_ID")
+
+p1 <- ggplot(count_summary, aes(x = Sample_ID, y = Total_Counts, fill = Donor)) +
+  geom_col() +
+  theme_classic() +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5),
+        legend.position = "right") +
+  labs(title = "Total Counts per Sample", x = "Sample", y = "Total Counts")
+
+p1
+```
+
+## Filter low-count samples
+
+```{r}
+# Identify low-count samples (samples with counts < mean - 2.5*SD)
+low_count_samples <- count_summary %>%
+  group_by(Organ) %>%
+  mutate(mean_counts = mean(Total_Counts),
+         sd_counts = sd(Total_Counts),
+         threshold = mean_counts - 2.5 * sd_counts,
+         is_low = Total_Counts < threshold) %>%
+  filter(is_low)
+
+if(nrow(low_count_samples) > 0) {
+  print("Low count samples identified:")
+  print(low_count_samples[, c("Barcode", "Donor", "Condition", "Total_Counts")])
+  
+  # Remove low count samples
+  counts <- counts[, !colnames(counts) %in% low_count_samples$Barcode]
+  metadata <- metadata[!metadata$Barcode %in% low_count_samples$Barcode, ]
+} else {
+  print("No low count samples identified")
+}
+
+```
+
+## Correlation across samples
+```{r correlation_analysis}
+cor_matrix <- cor(counts, method = "pearson")
+    
+#Set colors for annotations
+ann_colors <- list(
+  Donor = setNames(RColorBrewer::brewer.pal(length(unique(metadata$Donor)), "Set2"),
+                   unique(metadata$Donor)),
+  Condition = setNames(RColorBrewer::brewer.pal(length(unique(metadata$Condition)), "Set3"),
+                       unique(metadata$Condition))
+)
+
+#Plot correlation heatmap with clustering and annotations
+pheatmap(cor_matrix,
+         annotation_col = metadata[,c("Donor", "Condition")],
+         annotation_row = metadata[,c("Donor", "Condition")],
+         annotation_colors = ann_colors,
+         clustering_distance_rows = "euclidean",
+         clustering_distance_cols = "euclidean",
+         clustering_method = "complete",
+         show_rownames = FALSE,
+         show_colnames = FALSE,
+         main = "Sample Correlation Heatmap with Donor & Condition")
+```
+
+```{r}
+# Extract upper triangle of the correlation matrix, excluding the diagonal
+upper_tri <- cor_matrix[upper.tri(cor_matrix)]
+
+# Plot histogram
+hist(upper_tri,
+     breaks = 50,
+     main = "Distribution of Pairwise Correlations",
+     xlab = "Pearson Correlation Coefficient",
+     col = "skyblue", 
+     border = "white")
+```
+
+```{r}
+# Identify poorly correlating samples
+mean_cor <- rowMeans(cor_matrix)
+low_cor_threshold <- quantile(mean_cor, 0.1)  # Bottom 10%
+    
+if(any(mean_cor < low_cor_threshold)) {
+      low_cor_samples <- names(mean_cor[mean_cor < low_cor_threshold])
+      # Option to remove low correlated samples
+      # counts <- counts[, !colnames(counts) %in% low_cor_samples]
+      # metadata <- metadata[!metadata$Sample_ID %in% low_cor_samples, ]
+      
+      print(paste("Low correlation samples:", paste(low_cor_samples, collapse = ", ")))
+}
+```
+
+## Normalization
+```{r}
+# Filtering and normalization parameters
+cpm_threshold <- 2
+cpm_needed <- 48  # Minimum number of samples with expression above threshold
+
+# Create DGE object
+dge <- DGEList(counts = counts, 
+               group = metadata$Condition,
+               samples = metadata)
+  
+# Calculate normalization factors
+dge <- calcNormFactors(dge)
+  
+# Filter low-expressing genes
+keep_genes <- rowSums(cpm(dge) > cpm_threshold) >= cpm_needed
+dge_filtered <- dge[keep_genes,]
+```
+
+##PCA
+
+```{r PCA}
+# Perform PCA
+cpm_matrix <- cpm(dge_filtered)
+pca_result <- prcomp(t(cpm_matrix), center = TRUE, scale. = TRUE)
+    
+# Create PCA dataframe
+pca_df <- data.frame(
+    PC1 = pca_result$x[, 1],
+    PC2 = pca_result$x[, 2],
+    PC3 = pca_result$x[, 3],
+    Sample = rownames(pca_result$x)
+    ) %>%
+    left_join(metadata, by = c("Sample" = "Sample_ID"))
+    
+# Calculate variance explained
+var_explained <- round(summary(pca_result)$importance[2, 1:3] * 100, 1)
+    
+# Create PCA plot colored by condition
+p_condition <- ggplot(pca_df, aes(x = PC1, y = PC2)) +
+      geom_point(aes(color = Condition), size = 3) +
+      labs(title = paste("PCA - Colored by Condition"),
+           x = paste("PC1 (", var_explained[1], "%)", sep = ""),
+           y = paste("PC2 (", var_explained[2], "%)", sep = "")) +
+      theme_classic()
+p_condition
+```
+
+```{r}
+# Create PCA plot colored by donor
+p_donor <- ggplot(pca_df, aes(x = PC1, y = PC2)) +
+    geom_point(aes(color = factor(Donor)), size = 3) +
+    labs(title = paste("PCA - Colored by Donor"),
+         x = paste("PC1 (", var_explained[1], "%)", sep = ""),
+         y = paste("PC2 (", var_explained[2], "%)", sep = ""),
+         color = "Donor") +
+    theme_classic()
+p_donor
+
+
+```
+
+
+# Fitting linear model
+##Design model
+
+```{r design}
+design <- model.matrix(~ 0 + Condition + Donor, metadata)
+colnames(design) <- gsub("Condition", "", colnames(design))
+```
+
+# Voom transform
+```{r voom}
+v <- voom(dge_filtered, design, plot = TRUE, save.plot = TRUE)
+```
+## Fit Model
+
+```{r fit model}
+fit <- lmFit(v, design)
+```
+
+## Define comparisons (contrasts)
+Each comparison is assigned a name and its function using elementary algebra. In addition to the standard comparisons of the individual and combined gene perturbations with their control, there are also equations for the additive and the non-additive (synergistic model). In summary, the additive model assumes that the relative effect of A + B vs C (control) is equivalent to the addition of the individual relative effects: A vs C + B vs C (which amounts to A + B vs 2 times C). The non-additive model substracts the additive model from the observed experimental effect (AB vs C). If there is no non-additive interaction, the results of the non-additive model will amount to 0
+
+```{r contrasts}
+contrast.matrix <- makeContrasts(
+  NC = C - NC,
+  L = L - C,
+  P = P - C,
+  T = T - C,
+  O = O - C,
+  L_P_comb = LP - C,
+  L_P_add = L + P - 2*C,
+  L_P_syn = LP - L - P + C,
+  L_T_comb = LT - C,
+  L_T_add = L + T - 2*C,
+  L_T_syn = LT - L - T + C,
+  L_O_comb = LO - C,
+  L_O_add = L + O - 2*C,
+  L_O_syn = LO - L - O + C,
+  P_T_comb = PT - C,
+  P_T_add = P + T - 2*C,
+  P_T_syn = PT - P - T + C,
+  P_O_comb = PO - C,
+  P_O_add = P + O - 2*C,
+  P_O_syn = PO - P - O + C,
+  T_O_comb = TO - C,
+  T_O_add = T + O - 2*C,
+  T_O_syn = TO - T - O + C,
+  levels = design
+)
+
+cont.p <- t(contrast.matrix)
+h <- pheatmap(cont.p,
+              display_numbers = T, number_format = "%.0f",
+              breaks = seq(-2, 1, by = 1),
+              color = colorRampPalette(rev(brewer.pal(n = 4, name = "RdYlBu")))(12), 
+              cluster_cols = F, cluster_rows = F)
+print(h)
+```
+## Calculate coefficients and standard errors for each contrast
+```{r final model}
+fit.cont <- contrasts.fit(fit, contrast.matrix)
+fit.cont <- eBayes(fit.cont)
+plotSA(fit.cont, main = "Final model: Mean-variance trend", ylab = "Sqrt( standard deviation )")
+
+```
+## Generate DEG result tables
+```{r DEG tables}
+summa.fit <- decideTests(fit.cont, adjust.method = "fdr", p.value = 0.1)
+fdr_threshold <- 0.1
+res.list <- list()
+for (i in 1:length(colnames(fit.cont$contrasts))){
+  x <- topTable(fit.cont, coef = i, adjust.method = "fdr", sort.by = "none", n = Inf, 
+                genelist = rownames(dge_filtered))
+  res.list[[i]] <- x
+  names(res.list)[i] <- colnames(fit.cont$contrasts)[i]
+}
+```
+
+##Volcano and MA plots
+Here I explore graphically the results of the different additive, non-additive and combinatorial models of pairwise combinations of setressors and inflammatory molecules. Useful to identify which combinations have the greates non-additive interaction
+```{r Volcano and MA plots}
+par(mfrow = c(1, 2))
+for (i in 1:length(colnames(fit.cont$contrasts))){
+  plotMD(fit.cont, coef = i, status = summa.fit[, i], values = c(-1, 1))
+  volcanoplot(fit.cont, coef = i, highlight = 10, 
+              names = names(fit.cont$Amean))
+}
+```
+
+
+## Extent of non-additive effects
+See which combinations display more or less non-additive effects, using the p-value of the comparisons in the synergistic
+```{r Extent of synergy}
+synergy.pvals <- list()
+for (i in names(res.list)[grep("_syn", names(res.list))]) {
+  synergy.pvals[[i]] <- res.list[[i]]$P.Value
+}
+pi1 <- c()
+for (i in names(synergy.pvals)) {
+  pi1[i] <- 1 - qvalue(synergy.pvals[[i]])$pi0
+}
+pi1 #Non-null synergy p-values
+
+par(mfrow = c(1, 1))
+for (i in names(synergy.pvals)) {
+  hist(synergy.pvals[[i]], main = paste("Histogram of" , i))
+}
+
+```
+## Identification of synergistic genes
+
+```{r Identification of synergistic genes}
+#Define an expression cutoff range +/- the mean standard error for all empirically measured comparisons is used.  
+SE <- sqrt(fit.cont$s2.post) * fit.cont$stdev.unscaled
+meanSE <- mean(SE[,c("L","P","T","O","L_P_comb","L_T_comb","L_O_comb","P_T_comb","P_O_comb","T_O_comb")])
+log2FC.matrices <- list() 
+for (i in c("L_P","L_T","L_O","P_T","P_O","T_O")) {
+  log2FC.matrices[[i]] <- Reduce(function(x,y) merge(x,y, by = "ID", all = TRUE),
+                                 list(res.list[grep(i, names(res.list))][[1]][,c(1,2,5)],
+                                      res.list[grep(i, names(res.list))][[2]][,c(1,2,5)],
+                                      res.list[grep(i, names(res.list))][[3]][,c(1,2,5)] 
+                                      ))
+  colnames(log2FC.matrices[[i]]) <- c("gene", "Combinatorial.logFC", "Combinatorial.FDR",
+                                      "Additive.logFC", "Additive.FDR",
+                                      "Synergistic.logFC", "Synergistic.FDR")
+  log2FC.matrices[[i]] <- column_to_rownames(log2FC.matrices[[i]], var = "gene")
+}
+
+categorize.synergy <- function(logFCmatrix, meanSE){
+  m <- logFCmatrix
+  m$magnitude.syn <- NA
+  for (i in 1:length(rownames(m))){
+    if (m$Synergistic.logFC[i] > meanSE){
+      if (m$Additive.logFC[i] < -meanSE){
+        if (m$Combinatorial.logFC[i] > meanSE){
+          m$magnitude.syn[i] = "more.up"
+        } else m$magnitude.syn[i] = "less.down"
+      } else m$magnitude.syn[i] = "more.up"
+    }
+    else if (m$Synergistic.logFC[i] < -meanSE){
+      if (m$Additive.logFC[i] > meanSE){
+        if (m$Combinatorial.logFC[i] < -meanSE){
+          m$magnitude.syn[i] = "more.down"
+        } else m$magnitude.syn[i] = "less.up"
+      } else m$magnitude.syn[i] = "more.down"
+    } else m$magnitude.syn[i] = "not.significant"
+  }
+  m$magnitude.syn <- as.factor(m$magnitude.syn)
+  return(m)
+}
+
+synergy_categories <- list()
+for (i in names(log2FC.matrices)) {
+  synergy_categories[[i]] <- categorize.synergy(log2FC.matrices[[i]], meanSE)
+  synergy_categories[[i]]$syn.sig <- synergy_categories[[i]]$Synergistic.FDR < 0.1
+}
+
+```
+
+## Make tables for the interaction classification script
+
+```{r}
+for (i in c("L_P","L_T","L_O","P_T","P_O","T_O")) {
+  #Select genes with significant deviations from the additive model
+  syn.sig.genes <- rownames(
+    synergy_categories[[i]][(synergy_categories[[i]]$Synergistic.FDR < 0.1 & synergy_categories[[i]]$Combinatorial.logFC < 0.1),])
+  #Filter expression matrix based on genes
+  expr_mat <- v$E[syn.sig.genes,]
+  #Extract individual stimuli from the combination
+  s1 <- str_split(i,"_")[[1]][1]
+  s2 <- str_split(i,"_")[[1]][2]
+  #Modify the name of the combination to fit the metadata nomenclature
+  s3 <- gsub("_", "", i)
+  #Select the conditions of interest + control
+  expr_mat <- expr_mat[,metadata$Condition %in% c("C",s1,s2,s3)]
+  #Save table
+  write.csv(expr_mat, file = file.path(output_dir, paste0("tables/",i,"_syn_expr_matrix.csv")))
+}
+
+```
+
+
+## Plots
+
+```{r heatmap}
+# Load additional libraries for enhanced heatmaps
+if(!require(enrichR)) {
+  install.packages("enrichR")
+  library(enrichR)
+}
+
+organ_name <- "Kidney"
+lfc_threshold <- 0
+
+cont.exp <- c("L","P","T","O","L_P_comb","L_T_comb","L_O_comb","P_T_comb","P_O_comb","T_O_comb")
+cont.top.tables <- res.list[names(res.list) %in% cont.exp]
+
+# pull together the log-fold change of all the results
+log2FC <- map_dfc(cont.top.tables, ~.$logFC)
+# pull together the p-values of all the results
+pvals <- map_dfc(cont.top.tables, ~.$adj.P.Val)
+# add row names
+log2FC$gene = pvals$gene = rownames(fit.cont)
+log2FC <- log2FC %>% column_to_rownames("gene") %>% as.matrix()
+pvals <- pvals %>% column_to_rownames("gene") %>% as.matrix()
+# align matrices
+pvals = pvals[rownames(log2FC), colnames(log2FC)]
+
+# a new matrix with 0s for non-significant values
+log2FC[which(pvals >= fdr_threshold)] = 0
+log2FC[which(abs(log2FC) < lfc_threshold)] = 0
+
+#removes rows whose values are all zero
+log2FC <- log2FC[!rowSums(log2FC) == 0,]
+
+hm_df <- as.matrix(log2FC)
+colnames(hm_df) <- gsub("_comb", "", colnames(hm_df))
+  
+  # Create treatment annotation based on PCTS conditions
+  treatment_info <- data.frame(
+    Treatment = colnames(hm_df),
+    LPS = grepl("L", colnames(hm_df)),
+    Low_pH = grepl("P", colnames(hm_df)),
+    Hypoxia = grepl("O", colnames(hm_df)),
+    Hyperthermia = grepl("T", colnames(hm_df))
+  )
+  
+  # Create column annotation
+  ha_column <- HeatmapAnnotation(
+    LPS = treatment_info$LPS,
+    Low_pH = treatment_info$Low_pH,
+    Hypoxia = treatment_info$Hypoxia,
+    Hyperthermia = treatment_info$Hyperthermia,
+    col = list(
+      LPS = c("TRUE" = "#E41A1C", "FALSE" = "white"),
+      Low_pH = c("TRUE" = "#377EB8", "FALSE" = "white"),
+      Hypoxia = c("TRUE" = "#4DAF4A", "FALSE" = "white"),
+      Hyperthermia = c("TRUE" = "#FF7F00", "FALSE" = "white")
+    ),
+    annotation_name_side = "left",
+    annotation_name_gp = gpar(fontsize = 10),
+    show_legend = FALSE,
+    annotation_legend_param = list(
+      title_gp = gpar(fontsize = 10, fontface = "bold"),
+      labels_gp = gpar(fontsize = 10)
+    )
+  )
+  
+  # Enhanced row clustering
+  row_dist <- dist(hm_df, method = "euclidean")
+  row_hclust <- hclust(row_dist, method = "ward.D2")
+  
+  # Number of clusters 
+  k_clusters <- 20
+  
+  # Get cluster assignments
+  gene_clusters <- cutree(row_hclust, k = k_clusters)
+  
+  # Find top genes in each cluster
+  top_genes_by_cluster <- lapply(1:k_clusters, function(clust) {
+    genes_in_cluster <- rownames(hm_df)[gene_clusters == clust]
+    if(length(genes_in_cluster) == 0) return(character(0))
+    
+    gene_scores <- apply(hm_df[genes_in_cluster, , drop = FALSE], 1, 
+                        function(x) mean(abs(x)))
+    top_n <- min(3, length(genes_in_cluster))
+    top_genes <- names(sort(gene_scores, decreasing = TRUE)[1:top_n])
+    return(top_genes)
+  })
+  
+  all_top_genes <- unlist(top_genes_by_cluster)
+  
+  # GO enrichment analysis for clusters
+  cluster_go_terms <- list()
+  websiteLive <- getOption("enrichR.live")
+  
+  if(is.null(websiteLive)) websiteLive <- TRUE
+  
+  if(websiteLive) {
+    tryCatch({
+      listEnrichrSites()
+      setEnrichrSite("Enrichr")
+      dbs <- "GO_Biological_Process_2023"
+      
+      for(cluster in 1:k_clusters) {
+        cluster_genes <- names(gene_clusters[gene_clusters == cluster])
+        if(length(cluster_genes) >= 3) {
+          tryCatch({
+            enriched <- enrichr(cluster_genes, dbs)
+            if(nrow(enriched[[1]]) > 0) {
+              top_terms <- enriched[[1]][1:min(3, nrow(enriched[[1]])), "Term"]
+              # Clean up GO terms
+              top_terms <- gsub("\\(GO:\\d+\\)", "", top_terms)
+              top_terms <- substr(top_terms, 1, 40)  # Truncate long terms
+              formatted_terms <- paste(top_terms, collapse = "\n")
+              cluster_go_terms[[cluster]] <- formatted_terms
+            } else {
+              cluster_go_terms[[cluster]] <- paste("Cluster", cluster)
+            }
+            Sys.sleep(1)  # Rate limiting
+          }, error = function(e) {
+            cluster_go_terms[[cluster]] <<- paste("Cluster", cluster)
+          })
+        } else {
+          cluster_go_terms[[cluster]] <- paste("Cluster", cluster)
+        }
+      }
+    }, error = function(e) {
+      print("GO enrichment failed, using cluster numbers")
+      for(cluster in 1:k_clusters) {
+        cluster_go_terms[[cluster]] <- paste("Cluster", cluster)
+      }
+    })
+  } else {
+    for(cluster in 1:k_clusters) {
+      cluster_go_terms[[cluster]] <- paste("Cluster", cluster)
+    }
+  }
+  
+  names(cluster_go_terms) <- 1:k_clusters
+  
+  # Create row annotations
+  if(length(all_top_genes) > 0) {
+    row_ha <- rowAnnotation(
+      genes = anno_mark(
+        at = which(rownames(hm_df) %in% all_top_genes),
+        labels = rownames(hm_df)[rownames(hm_df) %in% all_top_genes],
+        labels_gp = gpar(fontsize = 8, fontface = "bold"),
+        padding = 0.5,
+        link_width = unit(2, "mm"),
+        extend = unit(1, "mm")
+      )
+    )
+  } else {
+    row_ha <- NULL
+  }
+  
+  # Left annotation with GO terms
+  left_ha <- rowAnnotation(
+    cluster_info = anno_textbox(
+      gene_clusters, 
+      cluster_go_terms, 
+      side = "left",
+      gp = gpar(col = "black", fontsize = 8),
+      text_space = unit(1, "pt"),
+      background_gp = gpar(fill = "white", col = "black")
+    )
+  )
+
+# Synergy Annotation
+synergy.hm.df <- list()
+for (i in names(synergy_categories)) {
+  synergy.hm.df[[i]] <- rownames_to_column(synergy_categories[[i]][c(7,8)], var = "gene") #Take the direction and significance
+  synergy.hm.df[[i]] <- synergy.hm.df[[i]][rownames(synergy_categories[[i]]) %in% rownames(hm_df),] #Check that it is in the DEG df
+  synergy.hm.df[[i]][synergy.hm.df[[i]][,3] == FALSE,2] <- "not.significant" #Replace the direction when not significant
+  synergy.hm.df[[i]] <- synergy.hm.df[[i]][,c(1,2)]
+}
+synergy.hm.df <- Reduce(function(x,y) merge(x,y, by = "gene", all = TRUE), synergy.hm.df) %>%
+  column_to_rownames(var = "gene") %>%
+  `colnames<-`(names(synergy_categories))
+
+for (i in names(synergy.hm.df)) {
+  synergy.hm.df[hm_df[,i]==0, i] <- "not.significant" #If not significantly DE, then not significantly synergistic
+}
+
+synergy.hm.df <- synergy.hm.df[rownames(hm_df),]
+
+prop_matrix <- sapply(synergy.hm.df, function(col) {
+  prop.table(table(col))
+})
+
+prop_matrix <- prop_matrix[!rownames(prop_matrix) %in% "not.significant",]
+prop_matrix <- prop_matrix[c("less.down","more.down","less.up","more.up"),]
+
+category_colors <- c(
+  "less.down" = "#d4b9da",   
+  "more.down" = "#762a83",   
+  "not.significant" = "white",   
+  "less.up"   = "#b8e186",   
+  "more.up"   = "#1b7837"    
+) 
+ha <- HeatmapAnnotation(
+  Proportion = anno_barplot(t(prop_matrix),  # barplot needs samples as rows
+                          gp = gpar(fill = category_colors[-3]),
+                          border = FALSE),
+  annotation_name_side = "left")
+synergy.hm <- Heatmap(synergy.hm.df,
+                      name = "interaction",
+                      col = category_colors,
+                      column_title = "Pairwise Interaction",
+                      column_title_gp = gpar(fontsize = 10, fontface = "bold"),
+                      show_row_names = FALSE,
+                      top_annotation = ha,
+                      use_raster = TRUE,
+                      raster_quality = 3,
+                      border = TRUE,
+                      border_gp = gpar(col = "black", lwd = 0.5),
+                      rect_gp = gpar(col = "white", lwd = 0.2))
+
+  # Create the heatmap
+hm <- Heatmap(
+    hm_df,
+    name = "Log2FC",
+    col = colorRamp2(c(-2, 0, 2), c('blue', 'white', 'red'), space = 'RGB'),
+    
+    # Column parameters
+    show_column_names = TRUE,
+    column_names_gp = gpar(fontsize = 12),
+    column_names_rot = 90,
+    column_names_side = "bottom",
+    cluster_columns = TRUE,
+    show_column_dend = FALSE,
+    column_title = paste("DEGs in", organ_name, " PCTS - Stimulation vs Control"),
+    column_title_gp = gpar(fontsize = 14, fontface = "bold"),
+    top_annotation = ha_column,
+    
+    # Row parameters
+    show_row_names = FALSE,
+    cluster_rows = row_hclust,
+    show_row_dend = FALSE,
+    row_title = paste0(nrow(hm_df), " DEGs"),
+    row_title_gp = gpar(fontsize = 14, fontface = "bold"),
+    row_title_rot = 90,
+    right_annotation = NULL,
+    left_annotation = left_ha,
+    
+    # Clustering
+    row_split = k_clusters,
+    row_gap = unit(2, "mm"),
+    
+    # General parameters
+    use_raster = TRUE,
+    raster_quality = 3,
+    border = TRUE,
+    border_gp = gpar(col = "black", lwd = 0.5),
+    rect_gp = gpar(col = "white", lwd = 0.2),
+    
+    # Legend
+    heatmap_legend_param = list(
+      at = seq(-3, 3, 1),
+      labels = c("-3", "-2", "-1", "0", "1", "2", "3"),
+      title_gp = gpar(fontsize = 10, fontface = "bold"),
+      labels_gp = gpar(fontsize = 9),
+      legend_height = unit(4, "cm")
+    )
+  )
+combined_hm <- hm + synergy.hm
+combined_hm
+
+# Save the heatmap
+ png(file.path(output_dir, paste0("plots/synergy_heatmap_", organ_name,".png")), 
+           width = 14, height = 12, units = "in", res = 300)
+ draw(combined_hm)
+ dev.off()
+  
+```
+
+## Boxplots
+This function allows for the graphical exploration of individual genes across conditions. Useful to see how the interaction looks like in the raw data
+```{r}
+# Function to create gene expression boxplots
+create_gene_boxplots <- function(counts, metadata, genes_of_interest, 
+                                log_transform = FALSE, save_plots = TRUE, path) {
+  
+  # Convert to CPM
+  dge <- DGEList(counts = counts)
+  dge <- calcNormFactors(dge)
+  
+  if(log_transform) {
+    cpm_data <- cpm(dge, log = TRUE)
+    y_label <- "Log2 CPM"
+  } else {
+    cpm_data <- cpm(dge, log = FALSE)
+    y_label <- "CPM"
+  }
+  
+  # Filter to genes of interest
+  genes_of_interest <- intersect(genes_of_interest, rownames(cpm_data))
+  if(length(genes_of_interest) == 0) {
+    stop("None of the genes of interest found in the data")
+  }
+  
+  cpm_subset <- cpm_data[genes_of_interest, , drop = FALSE]
+  
+  # Reshape data for plotting
+  plot_data <- cpm_subset %>%
+    as.data.frame() %>%
+    rownames_to_column("Gene") %>%
+    pivot_longer(cols = -Gene, names_to = "Sample_ID", values_to = "Expression") %>%
+    left_join(metadata, by = "Sample_ID")
+  
+  # Create individual plots for each gene
+  gene_plots <- list()
+  cond.order <- c("NC", "C", "L", "P", "T", "O", "LP", "LT",
+                                  "LO","PT", "PO", "TO")
+  
+  for(gene in genes_of_interest) {
+    gene_data <- plot_data[plot_data$Gene == gene,]
+    
+    p <- ggplot(gene_data, aes(x = Condition, y = Expression)) +
+      geom_boxplot(alpha = 0.7, outlier.shape = NA, fill = "white") +
+      geom_jitter(aes(color = factor(Donor)), 
+                  width = 0.25, size = 2.5, alpha = 0.8) +
+      labs(title = paste("Expression of", gene),
+           x = "Condition",
+           y = y_label,
+           color = "Donor") +
+      scale_x_discrete(limits = cond.order) +
+      theme_classic() +
+      theme(
+        plot.title = element_text(size = 14, face = "bold", hjust = 0.5),
+        axis.text.x = element_text(angle = 45, hjust = 1, size = 12),
+        axis.text.y = element_text(size = 12),
+        axis.title = element_text(size = 12, face = "bold"),
+        legend.title = element_text(size = 11, face = "bold"),
+        legend.text = element_text(size = 10)
+      ) +
+      scale_fill_brewer(type = "qual", palette = "Set3") +
+      scale_color_brewer(type = "qual", palette = "Dark2") +
+      guides(fill = "none")  # Hide fill legend since it's redundant with x-axis
+    
+    gene_plots[[gene]] <- p
+    
+    if(save_plots) {
+      ggsave(file.path(path, paste0("boxplot_", organ_name,"_", gene, ".png")), p, 
+             width = 10, height = 6, dpi = 300)
+    }
+  }
+  
+  return(gene_plots)
+}
+
+genes <- c("SLC35B3")
+# Create individual plots
+
+ individual_plots <- create_gene_boxplots(counts, metadata, genes, 
+                                log_transform = FALSE, save_plots = FALSE, path = file.path(output_dir,"plots/T_O/more.up"))
+
+```
+
